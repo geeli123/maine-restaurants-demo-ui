@@ -19,6 +19,7 @@ export function renderLoadingSpinner(message = 'Finding restaurants...') {
   `
 }
 
+
 // Error Message Component
 export function renderErrorMessage(error, onRetry) {
   return `
@@ -34,6 +35,7 @@ export function renderErrorMessage(error, onRetry) {
     </div>
   `
 }
+
 
 const BADGE_URLS = {
   2026: "https://www.pressherald.com/2026/02/26/best-75-places-to-eat-and-drink-in-greater-portland-in-2026/",
@@ -84,6 +86,7 @@ export function renderReviewCard(review) {
     </div>
   `
 }
+
 
 // Restaurant Card Component
 export function renderRestaurantCard(result) {
@@ -157,6 +160,7 @@ export function renderRestaurantCard(result) {
   `
 }
 
+
 // Extract and normalize additional addresses list
 export function getAdditionalAddresses(restaurant) {
   if (!restaurant || !restaurant.additional_addresses) return []
@@ -221,6 +225,7 @@ export function renderAdditionalAddressesSection(addresses, restaurantName = '')
     </div>
   `
 }
+
 
 // Restaurant Details Component
 export function renderRestaurantDetails(restaurant) {
@@ -289,6 +294,7 @@ export function renderRestaurantDetails(restaurant) {
     </div>
   `
 }
+
 
 // Search Results Component
 export function renderSearchResults(results, searchQuery, isLoadingMore = false) {

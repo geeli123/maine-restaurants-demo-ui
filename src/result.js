@@ -1,5 +1,8 @@
 import { renderRestaurantDetails, renderLoadingSpinner } from './components/components.js';
 import { supabase } from './config/supabase.js';
+import { getState } from './state.js';
+import { resolveWizardCriteria } from './config/wizardTagMapping.js';
+import { isVisibleInSearch } from './services/searchService.js';
 
 window.backToSearch = () => {
   window.location.href = '/results.html';
@@ -32,8 +35,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (restaurant) {
     contentArea.innerHTML = renderRestaurantDetails(restaurant);
 
-    // If additional_addresses is missing from cached item, refresh in background
-    if (restaurant.additional_addresses === undefined) {
+    // If additional_addresses or reviews is missing from cached item, refresh in background
+    if (restaurant.additional_addresses === undefined || restaurant.reviews === undefined) {
       try {
         const { data } = await supabase
           .from('restaurants_1')
@@ -66,12 +69,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         throw new Error(error?.message || 'Restaurant not found');
       }
 
-      const bStatus = String(data.business_status || 'OPEN').trim().toUpperCase();
-      const isClosed = bStatus !== 'OPEN' || bStatus.includes('CLOSED');
-      const cStatus = String(data.status || '').trim().toUpperCase();
-      const isDiscardedOrStaging = cStatus === 'DISCARDED' || cStatus === 'STAGING' || (cStatus !== 'ACTIVE' && cStatus !== 'APPROVED');
+      const wizardState = getState();
+      const criteria = resolveWizardCriteria(wizardState);
+      const visible = isVisibleInSearch(data, {
+        allowTemporarilyClosed: criteria.allowTemporarilyClosed,
+        businessStatusExclude: criteria.businessStatusExclude
+      });
 
-      if (isClosed || isDiscardedOrStaging) {
+      if (!visible) {
         throw new Error('Restaurant is currently unavailable');
       }
 

@@ -1,31 +1,27 @@
 // Main application logic
-import { generateEmbedding } from './services/embeddingService.js'
-import { searchRestaurants, hybridSearchRestaurants } from './services/searchService.js'
+import {
+  searchRestaurantsByWizardTags,
+  hydrateRestaurantReviews
+} from './services/searchService.js'
+import { resolveWizardCriteria } from './config/wizardTagMapping.js'
 import {
   renderLoadingSpinner,
   renderErrorMessage,
   renderSearchResults,
   renderRestaurantDetails
 } from './components/components.js'
-import badWordsRaw from '../bad_en.txt?raw'
-
-// Pre-compile bad words regexes for performance
-const badWordsRegexes = badWordsRaw
-  .split('\n')
-  .map(w => w.trim())
-  .filter(w => w.length > 0)
-  .map(w => {
-    const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    return new RegExp(`\\b${escaped}\\b`, 'i')
-  })
 
 // Application state
 const state = {
   results: [],
+  allRanked: [],
+  totalCount: 0,
+  criteria: null,
+  hasSearched: false,
   loading: false,
   loadingMore: false,
   error: null,
-  searchQuery: '', // The compiled string for display
+  searchQuery: '', // Readable summary for display
   matchCount: 5,
   selectedRestaurant: null,
   wizard: {
@@ -94,7 +90,7 @@ const VIBES = ['Cozy', 'Romantic', 'Lively', 'Upscale', 'Divey', 'Casual', 'Tren
 const FEATURES = ['Budget', 'Special Occasion', 'Kid-Friendly', 'Gluten-Free Options', 'Pet-Friendly', 'Vegan or Vegetarian', 'Outdoor or Patio Seating']
 
 function renderWizard() {
-  if (state.selectedRestaurant || state.results.length > 0 || state.loading || state.error) {
+  if (state.selectedRestaurant || state.hasSearched || state.results.length > 0 || state.loading || state.error) {
     wizardContainer.style.display = 'none'
     document.getElementById('advanced-options').style.display = 'none'
     return
@@ -224,34 +220,16 @@ window.prevWizardStep = () => {
 
 window.backToPreviousStep = () => {
   state.results = []
+  state.allRanked = []
+  state.totalCount = 0
+  state.hasSearched = false
   state.error = null
   state.wizard.step = 4
   render()
 }
 
 window.submitWizard = () => {
-  // Compile query
-  const parts = []
-  if (state.wizard.cuisine && state.wizard.cuisine !== 'Any') {
-    parts.push(state.wizard.cuisine + ' cuisine')
-  }
-  if (state.wizard.foodTruck === 'Yes') {
-    parts.push('food truck')
-  } else if (state.wizard.foodTruck === 'No') {
-    parts.push('sit-down restaurant')
-  }
-  if (state.wizard.seasonal === 'Year-round only') {
-    parts.push('year-round')
-  }
-  if (state.wizard.vibe && state.wizard.vibe !== 'Does not matter') {
-    parts.push(state.wizard.vibe + ' atmosphere')
-  }
-  if (state.wizard.features.length > 0) {
-    parts.push(state.wizard.features.join(' '))
-  }
-
-  const query = parts.join(' ') || 'best restaurants'
-  performSearch(query)
+  performSearch()
 }
 
 // Update UI based on state
@@ -260,7 +238,7 @@ function render() {
     wizardContainer.style.display = 'none'
     document.getElementById('advanced-options').style.display = 'none'
     contentArea.innerHTML = renderRestaurantDetails(state.selectedRestaurant)
-  } else if (state.results.length > 0 || state.error || state.loading) {
+  } else if (state.hasSearched || state.results.length > 0 || state.error || state.loading) {
     wizardContainer.style.display = 'none'
     document.getElementById('advanced-options').style.display = 'none'
 
@@ -275,7 +253,7 @@ function render() {
       content += renderLoadingSpinner()
     } else if (state.error && !state.loading) {
       content += renderErrorMessage(state.error, true)
-    } else if (state.results.length > 0) {
+    } else {
       content += renderSearchResults(state.results, state.searchQuery, state.loadingMore)
     }
     contentArea.innerHTML = content
@@ -288,6 +266,10 @@ function render() {
 
 window.resetSearch = () => {
   state.results = []
+  state.allRanked = []
+  state.totalCount = 0
+  state.criteria = null
+  state.hasSearched = false
   state.error = null
   state.searchQuery = ''
   state.selectedRestaurant = null
@@ -302,82 +284,73 @@ window.resetSearch = () => {
   render()
 }
 
-window.loadMoreSuggestions = () => {
+window.loadMoreSuggestions = async () => {
+  if (state.loadingMore || state.results.length >= state.totalCount) {
+    return
+  }
+
   state.matchCount += 5
   if (matchCountInput && matchCountDisplay) {
     matchCountInput.value = state.matchCount
     matchCountDisplay.textContent = state.matchCount
   }
-  if (state.searchQuery) {
-    performSearch(state.searchQuery, true)
+
+  state.loadingMore = true
+  render()
+
+  try {
+    const nextSlice = state.allRanked.slice(0, state.matchCount)
+    const hydrated = await hydrateRestaurantReviews(nextSlice)
+    state.allRanked = [
+      ...hydrated,
+      ...state.allRanked.slice(hydrated.length)
+    ]
+    state.results = hydrated
+  } catch (err) {
+    console.error('Load more failed:', err)
+  } finally {
+    state.loadingMore = false
+    render()
   }
 }
 
-// Perform search
-async function performSearch(query, isLoadMore = false) {
+// Perform tag-based search
+async function performSearch() {
+  const criteria = resolveWizardCriteria(state.wizard)
   state.error = null
-  if (isLoadMore) {
-    state.loadingMore = true
-  } else {
-    state.loading = true
-    state.results = []
-  }
-  state.searchQuery = query
+  state.hasSearched = true
+  state.loading = true
+  state.loadingMore = false
+  state.results = []
+  state.allRanked = []
+  state.totalCount = 0
+  state.criteria = criteria
+  state.searchQuery = criteria.summaryText
   render()
 
-  // Profanity check
-  const isProfane = badWordsRegexes.some(regex => regex.test(query))
-  if (isProfane) {
-    state.results = []
-    state.loading = false
-    state.loadingMore = false
-    render()
-    return []
-  }
-
   try {
-    const embedding = await generateEmbedding(query);
-    const searchResults = await hybridSearchRestaurants(
-      query,
-      embedding,
-      0.75,
-      state.matchCount
-    )
+    const {
+      results,
+      allRanked,
+      totalCount,
+      criteria: resolvedCriteria
+    } = await searchRestaurantsByWizardTags(state.wizard, state.matchCount)
 
-    // Add algorithmic jitter using a deterministic hash for stable sorting
-    // so results aren't completely random on every load more
-    const getStableHash = (str) => {
-      let hash = 0;
-      for (let i = 0; i < str.length; i++) {
-        hash = ((hash << 5) - hash) + str.charCodeAt(i);
-        hash |= 0;
-      }
-      return hash;
-    };
-
-    const jitterAmount = 0.02; // adjust this to control the amount of randomness
-    const jitteredResults = [...searchResults].sort((a, b) => {
-      const hashA = getStableHash((a.id || '') + query);
-      const hashB = getStableHash((b.id || '') + query);
-      const randomA = (Math.abs(hashA) % 10000) / 10000 * 2 - 1; // -1 to +1
-      const randomB = (Math.abs(hashB) % 10000) / 10000 * 2 - 1;
-
-      const scoreA = a.similarity + (randomA * jitterAmount);
-      const scoreB = b.similarity + (randomB * jitterAmount);
-      return scoreB - scoreA;
-    });
-
-    state.results = jitteredResults
+    state.results = results
+    state.allRanked = allRanked
+    state.totalCount = totalCount
+    state.criteria = resolvedCriteria
+    state.searchQuery = resolvedCriteria.summaryText
     state.loading = false
-    state.loadingMore = false
     render()
-    return searchResults
+    return results
   } catch (err) {
     const errorMessage = err.message || 'An unexpected error occurred during search'
     state.error = errorMessage
     state.results = []
+    state.allRanked = []
+    state.totalCount = 0
     state.loading = false
-    state.loadingMore = false
     console.error('Search failed:', err)
     render()
     return []
@@ -385,9 +358,7 @@ async function performSearch(query, isLoadMore = false) {
 }
 
 function handleRetry() {
-  if (state.searchQuery) {
-    performSearch(state.searchQuery)
-  }
+  performSearch()
 }
 
 function handleMatchCountChange() {

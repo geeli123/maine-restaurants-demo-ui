@@ -1,51 +1,227 @@
 import { supabase } from '../config/supabase.js'
+import { generateEmbedding } from './embeddingService.js'
+import {
+  resolveWizardCriteria,
+  isVisibleInSearch,
+  filterAndRankRestaurantsByWizardTags
+} from '../config/wizardTagMapping.js'
 
-/**
- * Helper to check whether a restaurant should be surfaced in search:
- * - Must NOT have a closed business status (e.g. CLOSED_TEMPORARILY, CLOSED_PERMANENTLY, or non-OPEN)
- * - Must NOT have DISCARDED or STAGING curation status (only ACTIVE or APPROVED)
- */
-function isVisibleInSearch(item) {
-  if (!item) return false
+export { isVisibleInSearch, filterAndRankRestaurantsByWizardTags }
 
-  // Business status check: do not surface closed business statuses
-  if (item.business_status != null) {
-    const bStatus = String(item.business_status).trim().toUpperCase()
-    if (bStatus !== 'OPEN' || bStatus.includes('CLOSED')) {
-      return false
-    }
-  }
+const RESTAURANT_SEARCH_COLUMNS = [
+  'id',
+  'name',
+  'location',
+  'address',
+  'additional_addresses',
+  'description',
+  'keywords',
+  'best_of_2026',
+  'best_of_2025',
+  'best_of_2024',
+  'best_of_2023',
+  'best_of_2022',
+  'best_of_2021',
+  'status',
+  'is_reviewed',
+  'google_maps_place_id',
+  'business_status'
+].join(', ')
 
-  // Curation status check: do not surface discarded or staging curation status
-  if (item.status != null) {
-    const cStatus = String(item.status).trim().toUpperCase()
-    if (cStatus === 'DISCARDED' || cStatus === 'STAGING') {
-      return false
-    }
-    if (cStatus !== 'ACTIVE' && cStatus !== 'APPROVED') {
-      return false
-    }
-  } else {
-    // Missing status defaults to STAGING in database schema
-    return false
-  }
+const REVIEW_DISPLAY_COLUMNS = [
+  'id',
+  'restaurant_id',
+  'title',
+  'short_review',
+  'link',
+  'post_date_gmt',
+  'status',
+  'is_reviewed'
+].join(', ')
 
-  return true
+function filterVisibleReviews(reviews) {
+  if (!Array.isArray(reviews)) return []
+  return reviews.filter(rev => {
+    if (!rev || !rev.status) return true
+    const rStatus = String(rev.status).trim().toUpperCase()
+    return rStatus !== 'DISCARDED' && rStatus !== 'STAGING'
+  })
 }
 
 function sanitizeRestaurant(item) {
-  // Also clean up nested reviews to exclude discarded or staging reviews
   if (Array.isArray(item.reviews)) {
     return {
       ...item,
-      reviews: item.reviews.filter(rev => {
-        if (!rev || !rev.status) return true
-        const rStatus = String(rev.status).trim().toUpperCase()
-        return rStatus !== 'DISCARDED' && rStatus !== 'STAGING'
-      })
+      reviews: filterVisibleReviews(item.reviews)
     }
   }
   return item
+}
+
+/**
+ * Fetch visible reviews for a batch of restaurant IDs.
+ * @param {string[]} restaurantIds
+ * @returns {Promise<Map<string, Array>>}
+ */
+export async function fetchReviewsForRestaurantIds(restaurantIds) {
+  const reviewMap = new Map()
+  const uniqueIds = [...new Set((restaurantIds || []).filter(Boolean))]
+  if (uniqueIds.length === 0) {
+    return reviewMap
+  }
+
+  const { data, error } = await supabase
+    .from('restaurant_reviews_1')
+    .select(REVIEW_DISPLAY_COLUMNS)
+    .in('restaurant_id', uniqueIds)
+    .order('post_date_gmt', { ascending: false })
+
+  if (error) {
+    console.error('Error fetching restaurant reviews:', error)
+    return reviewMap
+  }
+
+  for (const rev of filterVisibleReviews(data || [])) {
+    if (!reviewMap.has(rev.restaurant_id)) {
+      reviewMap.set(rev.restaurant_id, [])
+    }
+    reviewMap.get(rev.restaurant_id).push(rev)
+  }
+
+  return reviewMap
+}
+
+/**
+ * Attach reviews to a slice of restaurant objects in-place / returning copies.
+ */
+export async function hydrateRestaurantReviews(restaurants) {
+  const needsReviews = (restaurants || []).filter(r => !Array.isArray(r.reviews))
+  if (needsReviews.length === 0) {
+    return restaurants
+  }
+
+  const reviewMap = await fetchReviewsForRestaurantIds(needsReviews.map(r => r.id))
+  return restaurants.map(r => {
+    if (Array.isArray(r.reviews)) return r
+    return {
+      ...r,
+      reviews: reviewMap.get(r.id) || []
+    }
+  })
+}
+
+async function fetchCandidateRestaurants(criteria) {
+  const pageSize = 1000
+  let from = 0
+  const allRows = []
+
+  while (true) {
+    let query = supabase
+      .from('restaurants_1')
+      .select(RESTAURANT_SEARCH_COLUMNS)
+      .in('status', ['ACTIVE', 'APPROVED'])
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1)
+
+    if (criteria.allowTemporarilyClosed) {
+      query = query.or('business_status.is.null,business_status.eq.OPEN,business_status.eq.CLOSED_TEMPORARILY')
+    } else {
+      query = query.or('business_status.is.null,business_status.eq.OPEN')
+    }
+
+    const { data, error } = await query
+    if (error) {
+      console.error('Database tag search error:', error)
+      throw new Error(`Database search failed: ${error.message}`)
+    }
+
+    const batch = data || []
+    allRows.push(...batch)
+    if (batch.length < pageSize) {
+      break
+    }
+    from += pageSize
+  }
+
+  return allRows
+}
+
+/**
+ * Best-effort semantic similarity fetch using existing generate-embedding + search_restaurants RPC.
+ * Returns a Map<restaurantId, similarity> for client-side blending; returns an empty Map on failure
+ * so wizard search gracefully degrades to pure tag ranking.
+ */
+async function fetchSemanticSimilarityMap(semanticQuery, semanticLimit = 150) {
+  const similarityMap = new Map()
+  if (!semanticQuery || typeof semanticQuery !== 'string' || !semanticQuery.trim()) {
+    return similarityMap
+  }
+
+  try {
+    const embedding = await generateEmbedding(semanticQuery)
+    const { data, error } = await supabase.rpc('search_restaurants', {
+      query_embedding: embedding,
+      match_threshold: 0.0,
+      match_count: semanticLimit
+    })
+
+    if (error) {
+      console.warn('Semantic search RPC failed; falling back to pure tag ranking:', error)
+      return similarityMap
+    }
+
+    for (const row of data || []) {
+      if (row?.id != null && typeof row.similarity === 'number' && Number.isFinite(row.similarity)) {
+        similarityMap.set(row.id, row.similarity)
+      }
+    }
+  } catch (err) {
+    console.warn('Semantic embedding unavailable; falling back to pure tag ranking:', err)
+  }
+
+  return similarityMap
+}
+
+/**
+ * Query restaurants_1 with hard tag filters and blend tag match scores with vector similarity
+ * via parallel client-side merge (no database migration required).
+ * @param {object} wizardState - { cuisine, foodTruck, seasonal, vibe, features }
+ * @param {number} matchCount - Initial page size to hydrate with reviews
+ * @returns {Promise<{ results: Array, allRanked: Array, totalCount: number, criteria: object }>}
+ */
+export async function searchRestaurantsByWizardTags(wizardState = {}, matchCount = 5) {
+  const criteria = resolveWizardCriteria(wizardState)
+
+  try {
+    const [allRows, similarityMap] = await Promise.all([
+      fetchCandidateRestaurants(criteria),
+      fetchSemanticSimilarityMap(criteria.semanticQuery)
+    ])
+
+    const { results: allRanked } = filterAndRankRestaurantsByWizardTags(allRows, wizardState, {
+      similarityMap
+    })
+    const limit = Math.max(1, Number(matchCount) || 5)
+    const initialSlice = await hydrateRestaurantReviews(allRanked.slice(0, limit))
+
+    // Keep allRanked in sync with hydrated entries for fast "Load more"
+    const mergedAllRanked = [
+      ...initialSlice,
+      ...allRanked.slice(limit)
+    ]
+
+    return {
+      results: initialSlice,
+      allRanked: mergedAllRanked,
+      totalCount: mergedAllRanked.length,
+      criteria
+    }
+  } catch (error) {
+    if (error instanceof Error) {
+      throw error
+    }
+    throw new Error(`Restaurant tag search failed: ${String(error)}`)
+  }
 }
 
 /**
@@ -89,7 +265,7 @@ export async function searchRestaurants(
     }
 
     const results = (data || [])
-      .filter(isVisibleInSearch)
+      .filter(item => isVisibleInSearch(item))
       .map(sanitizeRestaurant)
     return results
   } catch (error) {
@@ -143,7 +319,7 @@ export async function hybridSearchRestaurants(
     }
 
     const results = (data || [])
-      .filter(isVisibleInSearch)
+      .filter(item => isVisibleInSearch(item))
       .map(sanitizeRestaurant)
     return results
   } catch (error) {
@@ -154,4 +330,3 @@ export async function hybridSearchRestaurants(
     throw new Error(`Hybrid restaurant search failed: ${String(error)}`)
   }
 }
-
