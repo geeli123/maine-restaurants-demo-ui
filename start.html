@@ -2,6 +2,16 @@
 
 <html lang="en">
 <head>
+  <!-- Google Tag Manager -->
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+  </script>
+  <script async src="https://www.googletagmanager.com/gtm.js?id=GTM-TZKX8X"></script>
+  <!-- End Google Tag Manager -->
+
   <meta charset="utf-8">
 
   <title>Maine Maine Match</title>
@@ -34,6 +44,15 @@
 </head>
 
 <body>
+  <!-- Google Tag Manager (noscript) -->
+  <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-TZKX8X" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+  <!-- End Google Tag Manager (noscript) -->
+
+  <nav class="pph-top-nav" aria-label="Press Herald navigation">
+    <a href="https://www.pressherald.com" class="pph-top-nav-link" aria-label="Portland Press Herald Home">
+      <img src="https://www.pressherald.com/wp-content/themes/newspack-mainetoday/assets/svg/masthead-pressherald.svg" alt="Portland Press Herald" class="pph-top-nav-logo" />
+    </a>
+  </nav>
 	
 <div class="mtm-wrapper ">	
 			
@@ -330,7 +349,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
 
 #mainemenumatch {
-	height: 100vh;
+	min-height: calc(100vh - 48px);
 	background: var(--background);
 	display: flex;
   flex-direction: column;
